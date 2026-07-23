@@ -1680,17 +1680,21 @@ export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
       }
     }
 
-    // Ensure direct and block outbounds exist if route is configured
-    if (config.route && config.route.rules && config.route.rules.length > 0) {
-      const hasDirectTag = outbounds.some((o) => o.tag === "direct")
-      const hasBlockTag = outbounds.some((o) => o.tag === "block")
+    // Always ensure direct/block outbounds exist. This used to be conditional on
+    // config.route.rules being non-empty, but that checks the *pre-rebuild* rules:
+    // the default route built below (when config.route is absent) emits rules with
+    // outbound: "direct", and in global-proxy mode config.route.rules is [] even
+    // though those generated rules still reference "direct". A stray unused
+    // direct/block outbound is harmless, so just always add them instead of trying
+    // to predict every path that references them.
+    const hasDirectTag = outbounds.some((o) => o.tag === "direct")
+    const hasBlockTag = outbounds.some((o) => o.tag === "block")
 
-      if (!hasDirectTag) {
-        outbounds.push({ type: "direct", tag: "direct" })
-      }
-      if (!hasBlockTag) {
-        outbounds.push({ type: "block", tag: "block" })
-      }
+    if (!hasDirectTag) {
+      outbounds.push({ type: "direct", tag: "direct" })
+    }
+    if (!hasBlockTag) {
+      outbounds.push({ type: "block", tag: "block" })
     }
 
     // Build full config
@@ -1769,50 +1773,57 @@ export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
       }
     }
 
-    // If no proxy outbound, override DNS and route with minimal direct config
-    // (split-routing DNS and geo rule_sets are pointless when everything goes direct)
-    if (!hasProxyOutbound) {
-      fullConfig.dns = {
-        servers: [{ tag: "local_dns", type: "udp", server: "8.8.8.8" }],
-        final: "local_dns",
-        independent_cache: true,
-      }
-      fullConfig.route = {
-        rules: [],
-        final: "proxy_out",
-        default_domain_resolver: "local_dns",
-      }
-      return fullConfig
-    }
-
-    // Proxy outbound (non-balancer): override DNS and route with minimal global-proxy config
+    // DNS: honor whatever the user configured on the DNS tab. Only fall back to a
+    // sane zero-config default when it's empty (e.g. a brand-new instance) — this
+    // used to unconditionally overwrite config.dns/config.route here whenever
+    // balancer mode was off (the common single-outbound case), silently discarding
+    // every edit made on the DNS/Route tabs even though the save appeared to succeed.
     //
-    // DNS 设计:
+    // DNS 设计 (fallback 分支):
     //   - remote_dns 通过 proxy_out 出站, 承担用户流量 DNS, 防污染/泄漏
     //   - local_resolver 不设 detour, sing-box 1.13 默认即走 direct
     //     (显式 detour 到一条空 direct 出站会被 1.13 拒绝启动, 错误:
     //      "detour to an empty direct outbound makes no sense")
-    //   - default_domain_resolver 指向 local_resolver, 让路由规则中的域名解析
-    //     在代理通道未就绪时也能完成 (WG peer 若是域名需要在握手前解析)
-    //   - dns.final 仍是 remote_dns: 用户正常上网时域名通过 WARP 解析
-    if (!balancerState.enabled) {
-      fullConfig.dns = {
-        servers: [
-          { tag: "remote_dns", type: "udp", server: "8.8.8.8", detour: "proxy_out" },
-          { tag: "local_resolver", type: "udp", server: "1.1.1.1" },
-        ],
-        final: "remote_dns",
-        independent_cache: true,
+    //   - dns.final 仍是 remote_dns: 用户正常上网时域名通过代理出站解析
+    if (!fullConfig.dns?.servers || fullConfig.dns.servers.length === 0) {
+      fullConfig.dns = hasProxyOutbound
+        ? {
+            servers: [
+              { tag: "remote_dns", type: "udp", server: "8.8.8.8", detour: "proxy_out" },
+              { tag: "local_resolver", type: "udp", server: "1.1.1.1" },
+            ],
+            final: "remote_dns",
+            independent_cache: true,
+          }
+        : {
+            servers: [{ tag: "local_dns", type: "udp", server: "8.8.8.8" }],
+            final: "local_dns",
+            independent_cache: true,
+          }
+    } else if (!hasProxyOutbound) {
+      // No real proxy outbound: proxy_out (if referenced) is at best a stub direct
+      // outbound. A DNS server whose detour points at an empty direct outbound makes
+      // sing-box 1.13 refuse to start ("detour to an empty direct outbound makes no
+      // sense"). The default DNS ships remote_dns with detour:"proxy_out", so a
+      // no-proxy instance (e.g. pure WireGuard inbound VPN server, or direct-only)
+      // using the default DNS would otherwise crash-loop on start — and `sing-box
+      // check` doesn't catch it because it never calls Start(). Since there's no
+      // proxy to route DNS through anyway, strip detour so those servers resolve
+      // directly. Only touches the no-proxy case; real-proxy configs keep their detour.
+      const strippedServers = fullConfig.dns.servers.map((s) => {
+        if (!s.detour) return s
+        const { detour, ...rest } = s
+        return rest
+      })
+      const changed = strippedServers.some((s, i) => s !== fullConfig.dns!.servers![i])
+      if (changed) {
+        fullConfig.dns = { ...fullConfig.dns, servers: strippedServers }
       }
-      fullConfig.route = {
-        rules: [],
-        final: "proxy_out",
-        default_domain_resolver: "local_resolver",
-      }
-      return fullConfig
     }
 
-    // Balancer mode: build urltest outbound and route from existing config.
+    // Route is built below from config.route (the Route tab's rules/final) for both
+    // balancer and non-balancer cases. A missing default_domain_resolver is filled
+    // in by the fallback at the end of this function.
     // 含 endpoints[] 的 tag 是因为 WireGuard/WARP 已从 outbounds 迁到 endpoints
     // (见 getFullConfig 开头的迁移逻辑), 二者共享 tag 命名空间;
     // 若这里只取 outbounds, 路由规则中指向 WG/WARP 的 tag 会被误过滤.
@@ -1844,13 +1855,28 @@ export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
       }
 
       const ruleSetDefinitions: RuleSet[] = []
+      // Rule-sets are fetched by sing-box at startup and treated as fatal if the
+      // request fails — a raw.githubusercontent.com hiccup (common from mainland
+      // China) means the whole instance refuses to start. Routed through a GitHub
+      // accelerator mirror instead of hitting GitHub directly; swap GH_PROXY (or
+      // drop it) if this mirror ever goes away. Underlying sources documented
+      // per-entry below.
+      const GH_PROXY = "https://v6.gh-proxy.org/"
       const ruleSetUrls: Record<string, string> = {
-        "geosite-cn": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
-        "geoip-cn": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
-        "geosite-category-ads-all": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs",
-        "geosite-geolocation-!cn": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-!cn.srs",
-        "geoip-private": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-private.srs",
-        "geosite-gfw": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-gfw.srs",
+        "geosite-cn": GH_PROXY + "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
+        "geoip-cn": GH_PROXY + "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
+        "geosite-category-ads-all": GH_PROXY + "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs",
+        // Kept as a safety net: the GFW toggle used a transient "geosite-geolocation-!cn"
+        // tag in an earlier iteration of this branch, so a config saved back then and
+        // reloaded now would carry a manual rule referencing it — without this entry
+        // that reference resolves to nothing and sing-box FATALs with "rule-set not
+        // found". URL is valid (200). Harmless when unreferenced (only emitted per tag).
+        "geosite-geolocation-!cn": GH_PROXY + "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-!cn.srs",
+        // Actual gfwlist (github.com/gfwlist/gfwlist), converted to sing-box .srs by
+        // DustinWin/ruleset_geodata's daily build (which itself runs gfwlist2dnsmasq
+        // against the live gfwlist). SagerNet/sing-geosite never published a "gfw" set
+        // despite the earlier code assuming it did — that URL 404'd unconditionally.
+        "geosite-gfw": GH_PROXY + "https://raw.githubusercontent.com/DustinWin/ruleset_geodata/sing-box-ruleset/gfw.srs",
       }
 
       for (const tag of usedRuleSets) {
@@ -1902,7 +1928,12 @@ export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
           final: "proxy_out",
         }
       } else {
+        // No route configured yet, but the DNS tab's default rule can still
+        // reference geosite-cn — generate its definition so that reference isn't
+        // left dangling (previously this branch emitted no rule_set at all).
+        const ruleSetDefs = generateRuleSetDefinitions([], fullConfig.dns?.rules)
         fullConfig.route = {
+          rule_set: ruleSetDefs.length > 0 ? ruleSetDefs : undefined,
           rules: [],
           final: "proxy_out",
         }
@@ -1925,40 +1956,20 @@ export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
     } else if (outbounds.length > 0) {
       // Create default route with final pointing to proxy_out
       // Note: action is required in sing-box 1.11.0+
+      // Built through generateRuleSetDefinitions (not hand-written) so this default
+      // route's rule_set definitions also get the GH_PROXY mirror — this branch
+      // used to bypass the helper and hit raw.githubusercontent.com directly.
+      const defaultRules: RouteRule[] = [
+        { action: "route", rule_set: ["geosite-cn"], outbound: "direct" },
+        { action: "route", rule_set: ["geoip-cn"], outbound: "direct" },
+        { action: "route", ip_is_private: true, outbound: "direct" },
+      ]
+      const ruleSetDefs = generateRuleSetDefinitions(defaultRules, fullConfig.dns?.rules)
       fullConfig.route = {
-        rule_set: [
-          {
-            tag: "geosite-cn",
-            type: "remote",
-            format: "binary",
-            url: "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
-          },
-          {
-            tag: "geoip-cn",
-            type: "remote",
-            format: "binary",
-            url: "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
-          },
-        ],
-        rules: [
-          {
-            action: "route",
-            rule_set: ["geosite-cn"],
-            outbound: "direct",
-          },
-          {
-            action: "route",
-            rule_set: ["geoip-cn"],
-            outbound: "direct",
-          },
-          {
-            action: "route",
-            ip_is_private: true,
-            outbound: "direct",
-          },
-        ],
+        rule_set: ruleSetDefs.length > 0 ? ruleSetDefs : undefined,
+        rules: defaultRules,
         final: "proxy_out",
-        default_domain_resolver: "local_dns",
+        // default_domain_resolver filled in below from whatever DNS servers actually exist
       }
     }
 
