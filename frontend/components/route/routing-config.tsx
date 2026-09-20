@@ -139,6 +139,13 @@ export function RoutingConfig({ showCard = true, availableOutbounds = EMPTY_OUTB
     setBlockIps(bIps.join("\n"))
     setRules(manualRules)
 
+    // Infer route mode from existing config: if it already has rules, open rule
+    // mode so the saved rules aren't wiped by the default global-proxy mode on the
+    // next state sync (which would otherwise set route to { rules: [], final }).
+    if (initialConfig.rules && initialConfig.rules.length > 0) {
+      setRouteMode("rules")
+    }
+
     isInitializedRef.current = true
   }, [initialConfig])
 

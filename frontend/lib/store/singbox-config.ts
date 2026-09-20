@@ -1769,60 +1769,14 @@ export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
       }
     }
 
-    // If no proxy outbound, override DNS and route with minimal direct config
-    // (split-routing DNS and geo rule_sets are pointless when everything goes direct)
-    if (!hasProxyOutbound) {
-      fullConfig.dns = {
-        servers: [{ tag: "local_dns", type: "udp", server: "8.8.8.8" }],
-        final: "local_dns",
-        independent_cache: true,
-      }
-      fullConfig.route = {
-        rules: [],
-        final: "proxy_out",
-        default_domain_resolver: "local_dns",
-      }
-      return fullConfig
-    }
-
-    // Proxy outbound (non-balancer): override DNS and route with minimal global-proxy config
-    //
-    // DNS 设计:
-    //   - remote_dns 通过 proxy_out 出站, 承担用户流量 DNS, 防污染/泄漏
-    //   - local_resolver 不设 detour, sing-box 1.13 默认即走 direct
-    //     (显式 detour 到一条空 direct 出站会被 1.13 拒绝启动, 错误:
-    //      "detour to an empty direct outbound makes no sense")
-    //   - default_domain_resolver 指向 local_resolver, 让路由规则中的域名解析
-    //     在代理通道未就绪时也能完成 (WG peer 若是域名需要在握手前解析)
-    //   - dns.final 仍是 remote_dns: 用户正常上网时域名通过 WARP 解析
-    if (!balancerState.enabled) {
-      fullConfig.dns = {
-        servers: [
-          { tag: "remote_dns", type: "udp", server: "8.8.8.8", detour: "proxy_out" },
-          { tag: "local_resolver", type: "udp", server: "1.1.1.1" },
-        ],
-        final: "remote_dns",
-        independent_cache: true,
-      }
-      fullConfig.route = {
-        rules: [],
-        final: "proxy_out",
-        default_domain_resolver: "local_resolver",
-      }
-      return fullConfig
-    }
-
-    // Balancer mode: build urltest outbound and route from existing config.
-    // 含 endpoints[] 的 tag 是因为 WireGuard/WARP 已从 outbounds 迁到 endpoints
-    // (见 getFullConfig 开头的迁移逻辑), 二者共享 tag 命名空间;
-    // 若这里只取 outbounds, 路由规则中指向 WG/WARP 的 tag 会被误过滤.
+    // validOutboundTags / generateRuleSetDefinitions 提前声明, 供下方
+    // !hasProxyOutbound / !balancerState.enabled / 负载均衡 三个分支共用
+    // (若放在后面会在 !hasProxyOutbound 分支触发 TDZ 报错)。
     const validOutboundTags = new Set<string>([
       ...outbounds.map((o) => o.tag),
       ...mergedEndpoints.map((ep) => ep.tag).filter((t): t is string => typeof t === "string" && t.length > 0),
     ])
 
-    // Helper function to generate rule_set definitions for used rule_set tags
-    // Collects from both route rules and DNS rules
     const generateRuleSetDefinitions = (routeRules: RouteRule[], dnsRules?: DNSRule[]): RuleSet[] => {
       const usedRuleSets = new Set<string>()
       for (const rule of routeRules) {
@@ -1867,6 +1821,85 @@ export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
       return ruleSetDefinitions
     }
 
+    // If no proxy outbound, override DNS and route with minimal direct config
+    // (split-routing DNS and geo rule_sets are pointless when everything goes direct)
+    if (!hasProxyOutbound) {
+      fullConfig.dns = {
+        servers: [{ tag: "local_dns", type: "udp", server: "8.8.8.8" }],
+        final: "local_dns",
+        independent_cache: true,
+      }
+      // Preserve user-configured routing rules (IP/CIDR, domains, presets) even
+      // when there is no real proxy outbound. Direct/block IP/CIDR rules are
+      // still meaningful without a proxy, so discarding them was wrong. Only fall
+      // back to a minimal route when no rules are configured.
+      if (config.route && config.route.rules && config.route.rules.length > 0) {
+        const filteredRules = (config.route.rules || []).filter((r) => {
+          if (r.outbound && !validOutboundTags.has(r.outbound)) return false
+          return true
+        })
+        if (filteredRules.length > 0 || config.route.final) {
+          const ruleSetDefs = generateRuleSetDefinitions(filteredRules, fullConfig.dns?.rules)
+          fullConfig.route = {
+            ...config.route,
+            rule_set: ruleSetDefs.length > 0 ? ruleSetDefs : undefined,
+            rules: filteredRules,
+            final: config.route.final || "proxy_out",
+            default_domain_resolver: config.route.default_domain_resolver || "local_dns",
+          }
+          return fullConfig
+        }
+      }
+      fullConfig.route = {
+        rules: [],
+        final: "proxy_out",
+        default_domain_resolver: "local_dns",
+      }
+      return fullConfig
+    }
+
+    // Proxy outbound (non-balancer): override DNS and route with minimal global-proxy config
+    //
+    // DNS 设计:
+    //   - remote_dns 通过 proxy_out 出站, 承担用户流量 DNS, 防污染/泄漏
+    //   - local_resolver 不设 detour, sing-box 1.13 默认即走 direct
+    //     (显式 detour 到一条空 direct 出站会被 1.13 拒绝启动, 错误:
+    //      "detour to an empty direct outbound makes no sense")
+    //   - default_domain_resolver 指向 local_resolver, 让路由规则中的域名解析
+    //     在代理通道未就绪时也能完成 (WG peer 若是域名需要在握手前解析)
+    //   - dns.final 仍是 remote_dns: 用户正常上网时域名通过 WARP 解析
+    if (!balancerState.enabled) {
+      fullConfig.dns = {
+        servers: [
+          { tag: "remote_dns", type: "udp", server: "8.8.8.8", detour: "proxy_out" },
+          { tag: "local_resolver", type: "udp", server: "1.1.1.1" },
+        ],
+        final: "remote_dns",
+        independent_cache: true,
+      }
+      // Preserve user-configured routing rules (IP/CIDR, domains, presets) when
+      // present. Only fall back to a minimal global-proxy route when no rules are
+      // configured. Without this, a standard single-proxy setup (balancer off,
+      // the default) would discard every route rule set in the UI, so e.g.
+      // IP/CIDR entries never reached the saved config.
+      if (config.route && config.route.rules && config.route.rules.length > 0) {
+        // Keep the DNS override above, but do NOT return here: fall through to
+        // the `else if (config.route)` branch (line ~1910) which preserves the
+        // user's route rules.
+      } else {
+        fullConfig.route = {
+          rules: [],
+          final: "proxy_out",
+          default_domain_resolver: "local_resolver",
+        }
+        return fullConfig
+      }
+    }
+
+    // Balancer mode: build urltest outbound and route from existing config.
+    // 含 endpoints[] 的 tag 是因为 WireGuard/WARP 已从 outbounds 迁到 endpoints
+    // (见 getFullConfig 开头的迁移逻辑), 二者共享 tag 命名空间;
+    // 若这里只取 outbounds, 路由规则中指向 WG/WARP 的 tag 会被误过滤.
     // sing-box route config
     if (balancerState.enabled && balancerState.selectedOutbounds.length >= 2) {
       // Balancer mode: use urltest outbound
