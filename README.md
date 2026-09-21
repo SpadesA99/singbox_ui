@@ -4,7 +4,7 @@
 
 <div align="center">
 
-[![Docker Image](https://img.shields.io/badge/ghcr.io-singbox__ui-blue?logo=docker)](https://github.com/SpadesA99/singbox_ui/pkgs/container/singbox_ui)
+[![Docker Image](https://img.shields.io/badge/ghcr.io-singbox__ui-blue?logo=docker)](https://github.com/DarrenWen/singbox_ui/pkgs/container/singbox_ui)
 [![Build Status](https://github.com/SpadesA99/singbox_ui/actions/workflows/docker-build.yml/badge.svg)](https://github.com/SpadesA99/singbox_ui/actions)
 [![GitHub Stars](https://img.shields.io/github/stars/SpadesA99/singbox_ui?style=flat&logo=github)](https://github.com/SpadesA99/singbox_ui/stargazers)
 [![License](https://img.shields.io/github/license/SpadesA99/singbox_ui)](LICENSE)
@@ -99,7 +99,7 @@
 ```yaml
 services:
   singbox-ui:
-    image: ghcr.io/spadesa99/singbox_ui:latest
+    image: ghcr.io/darrenwen/singbox_ui:latest
     container_name: singbox-ui
     restart: unless-stopped
     network_mode: host

@@ -1205,6 +1205,54 @@ interface SingboxConfigStore {
   getFullConfig: () => SingBoxConfig
 }
 
+// ============= Shared helpers =============
+
+/**
+ * Pick the DNS server tag that `route.default_domain_resolver` falls back to when
+ * the user leaves it on "auto" (or is carrying a stale / orphaned tag).
+ *
+ * Priority:
+ *   1. IP-based udp/tcp with NO detour — usable before the proxy tunnel exists.
+ *      A detour-ed resolver here can deadlock: resolving the proxy server's own
+ *      domain would require the proxy to be up already.
+ *   2. any IP-based udp/tcp resolver
+ *   3. any tagged server
+ *
+ * Exported so the routing UI and getFullConfig() share a single definition of
+ * "auto". The UI hides the value whenever it equals this auto-pick — otherwise
+ * choosing "auto" would come back as the concrete tag after saving and look like
+ * the setting had been silently dropped.
+ */
+export function pickAutoDomainResolverTag(
+  servers: Array<{ tag?: string; type?: string; server?: string; detour?: string }>
+): string | undefined {
+  const isIpResolver = (s: { type?: string; server?: string }) =>
+    (s.type === "udp" || s.type === "tcp") && !!s.server && /^[\d.:]+$/.test(s.server!)
+  const ipNoDetour = servers.find((s) => isIpResolver(s) && !s.detour)
+  const ipResolver = servers.find(isIpResolver)
+  return ipNoDetour?.tag || ipResolver?.tag || servers.find((s) => s.tag)?.tag
+}
+
+/**
+ * Keep a user-supplied `route.default_domain_resolver` if — and only if — it points
+ * at a DNS server that will actually exist in the emitted config; otherwise fall
+ * back to the auto-pick. `undefined` means "no usable resolver at all".
+ *
+ * dns.servers is rebuilt per mode (proxy / no-proxy / balancer), so a tag the user
+ * picked earlier can silently become orphaned, and an orphaned tag makes sing-box
+ * refuse to start. Callers that return before the end-of-function reference check
+ * must use this instead of trusting the raw value.
+ */
+export function resolveDomainResolverTag(
+  requested: string | DomainResolveOptions | undefined,
+  servers: Array<{ tag?: string; type?: string; server?: string; detour?: string }>
+): string | undefined {
+  const tag = typeof requested === "string" ? requested : requested?.server
+  const tags = new Set(servers.map((s) => s.tag).filter(Boolean) as string[])
+  if (tag && tags.has(tag)) return tag
+  return pickAutoDomainResolverTag(servers)
+}
+
 // ============= Store Implementation =============
 
 export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
@@ -1744,6 +1792,27 @@ export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
       fullConfig.outbounds = outbounds
     }
 
+    // Resolve the tag that route.final / dns.servers[].detour should reference.
+    //
+    // 下方多处硬编码 "proxy_out" 作为默认出口与 DNS detour, 但出站 tag 完全由用户
+    // 在 UI 里决定 —— 从订阅导入的节点 tag 是节点名 (如 "香港01"), 手动改过 tag 的
+    // 出站同理。当 outbounds 里存在代理出站却不叫 proxy_out 时, 上面的 direct 补位
+    // 不会触发 (hasProxyOutbound 已为 true), 于是落盘配置出现
+    //   route.final = "proxy_out" 但 outbounds 里没有 proxy_out
+    // 这种悬空引用, sing-box 启动直接报:
+    //   FATAL start service: default outbound not found: proxy_out
+    // (已实测: 代理出站 tag 非 proxy_out 时逐字复现该报错)
+    //
+    // 注意 dns.servers[].detour 悬空会报另一条:
+    //   FATAL start service: start dns/udp[remote_dns]: outbound detour not found: proxy_out
+    // 因此这里统一解析出一个"真实存在的出口 tag", 供下方所有引用点使用。
+    // 正常场景 (出站 tag 本就是 proxy_out) 下其值恒为 "proxy_out", 行为不变。
+    const proxyOutboundTag: string =
+      outbounds.find((o) => o.tag === "proxy_out")?.tag ||
+      mergedEndpoints.find((ep) => ep.tag === "proxy_out")?.tag ||
+      outbounds.find((o) => o.type !== "direct" && o.type !== "block" && o.type !== "dns")?.tag ||
+      "proxy_out"
+
     // Auto-fill domain_resolver for DNS servers that use domain addresses (https/tls/quic/h3)
     if (fullConfig.dns?.servers) {
       const domainTypes = new Set(["https", "tls", "quic", "h3"])
@@ -1769,60 +1838,14 @@ export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
       }
     }
 
-    // If no proxy outbound, override DNS and route with minimal direct config
-    // (split-routing DNS and geo rule_sets are pointless when everything goes direct)
-    if (!hasProxyOutbound) {
-      fullConfig.dns = {
-        servers: [{ tag: "local_dns", type: "udp", server: "8.8.8.8" }],
-        final: "local_dns",
-        independent_cache: true,
-      }
-      fullConfig.route = {
-        rules: [],
-        final: "proxy_out",
-        default_domain_resolver: "local_dns",
-      }
-      return fullConfig
-    }
-
-    // Proxy outbound (non-balancer): override DNS and route with minimal global-proxy config
-    //
-    // DNS 设计:
-    //   - remote_dns 通过 proxy_out 出站, 承担用户流量 DNS, 防污染/泄漏
-    //   - local_resolver 不设 detour, sing-box 1.13 默认即走 direct
-    //     (显式 detour 到一条空 direct 出站会被 1.13 拒绝启动, 错误:
-    //      "detour to an empty direct outbound makes no sense")
-    //   - default_domain_resolver 指向 local_resolver, 让路由规则中的域名解析
-    //     在代理通道未就绪时也能完成 (WG peer 若是域名需要在握手前解析)
-    //   - dns.final 仍是 remote_dns: 用户正常上网时域名通过 WARP 解析
-    if (!balancerState.enabled) {
-      fullConfig.dns = {
-        servers: [
-          { tag: "remote_dns", type: "udp", server: "8.8.8.8", detour: "proxy_out" },
-          { tag: "local_resolver", type: "udp", server: "1.1.1.1" },
-        ],
-        final: "remote_dns",
-        independent_cache: true,
-      }
-      fullConfig.route = {
-        rules: [],
-        final: "proxy_out",
-        default_domain_resolver: "local_resolver",
-      }
-      return fullConfig
-    }
-
-    // Balancer mode: build urltest outbound and route from existing config.
-    // 含 endpoints[] 的 tag 是因为 WireGuard/WARP 已从 outbounds 迁到 endpoints
-    // (见 getFullConfig 开头的迁移逻辑), 二者共享 tag 命名空间;
-    // 若这里只取 outbounds, 路由规则中指向 WG/WARP 的 tag 会被误过滤.
+    // validOutboundTags / generateRuleSetDefinitions 提前声明, 供下方
+    // !hasProxyOutbound / !balancerState.enabled / 负载均衡 三个分支共用
+    // (若放在后面会在 !hasProxyOutbound 分支触发 TDZ 报错)。
     const validOutboundTags = new Set<string>([
       ...outbounds.map((o) => o.tag),
       ...mergedEndpoints.map((ep) => ep.tag).filter((t): t is string => typeof t === "string" && t.length > 0),
     ])
 
-    // Helper function to generate rule_set definitions for used rule_set tags
-    // Collects from both route rules and DNS rules
     const generateRuleSetDefinitions = (routeRules: RouteRule[], dnsRules?: DNSRule[]): RuleSet[] => {
       const usedRuleSets = new Set<string>()
       for (const rule of routeRules) {
@@ -1867,6 +1890,101 @@ export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
       return ruleSetDefinitions
     }
 
+    // If no proxy outbound, override DNS and route with minimal direct config
+    // (split-routing DNS and geo rule_sets are pointless when everything goes direct)
+    if (!hasProxyOutbound) {
+      fullConfig.dns = {
+        servers: [{ tag: "local_dns", type: "udp", server: "8.8.8.8" }],
+        final: "local_dns",
+        independent_cache: true,
+      }
+      // Preserve user-configured routing rules (IP/CIDR, domains, presets) even
+      // when there is no real proxy outbound. Direct/block IP/CIDR rules are
+      // still meaningful without a proxy, so discarding them was wrong. Only fall
+      // back to a minimal route when no rules are configured.
+      if (config.route && config.route.rules && config.route.rules.length > 0) {
+        const filteredRules = (config.route.rules || []).filter((r) => {
+          if (r.outbound && !validOutboundTags.has(r.outbound)) return false
+          return true
+        })
+        if (filteredRules.length > 0 || config.route.final) {
+          const ruleSetDefs = generateRuleSetDefinitions(filteredRules, fullConfig.dns?.rules)
+          fullConfig.route = {
+            ...config.route,
+            rule_set: ruleSetDefs.length > 0 ? ruleSetDefs : undefined,
+            rules: filteredRules,
+            final:
+              config.route.final && validOutboundTags.has(config.route.final)
+                ? config.route.final
+                : proxyOutboundTag,
+            // This branch returns before the end-of-function reference check, so the
+            // tag must be validated here: dns.servers was just rebuilt down to the
+            // single "local_dns" entry above, making any other previously-valid tag
+            // orphaned (e.g. a "remote_dns" left over from when a proxy existed).
+            default_domain_resolver:
+              resolveDomainResolverTag(config.route.default_domain_resolver, fullConfig.dns?.servers || []) ||
+              "local_dns",
+          }
+          return fullConfig
+        }
+      }
+      fullConfig.route = {
+        rules: [],
+        final: "proxy_out",
+        default_domain_resolver: "local_dns",
+      }
+      return fullConfig
+    }
+
+    // Proxy outbound (non-balancer): override DNS and route with minimal global-proxy config
+    //
+    // DNS 设计:
+    //   - remote_dns 通过 proxy_out 出站, 承担用户流量 DNS, 防污染/泄漏
+    //   - local_resolver 不设 detour, sing-box 1.13 默认即走 direct
+    //     (显式 detour 到一条空 direct 出站会被 1.13 拒绝启动, 错误:
+    //      "detour to an empty direct outbound makes no sense")
+    //   - default_domain_resolver 指向 local_resolver, 让路由规则中的域名解析
+    //     在代理通道未就绪时也能完成 (WG peer 若是域名需要在握手前解析)
+    //   - dns.final 仍是 remote_dns: 用户正常上网时域名通过 WARP 解析
+    if (!balancerState.enabled) {
+      fullConfig.dns = {
+        servers: [
+          { tag: "remote_dns", type: "udp", server: "8.8.8.8", detour: proxyOutboundTag },
+          { tag: "local_resolver", type: "udp", server: "1.1.1.1" },
+        ],
+        final: "remote_dns",
+        independent_cache: true,
+      }
+      // Preserve user-configured routing rules (IP/CIDR, domains, presets) when
+      // present. Only fall back to a minimal global-proxy route when no rules are
+      // configured. Without this, a standard single-proxy setup (balancer off,
+      // the default) would discard every route rule set in the UI, so e.g.
+      // IP/CIDR entries never reached the saved config.
+      if (config.route && config.route.rules && config.route.rules.length > 0) {
+        // Keep the DNS override above, but do NOT return here: fall through to
+        // the `else if (config.route)` branch (line ~1910) which preserves the
+        // user's route rules.
+      } else {
+        // No route rules: only `final` needs a sane default, but an explicit
+        // resolver choice still has to survive. This used to hard-code
+        // "local_resolver", which silently discarded whatever the user picked in
+        // the routing tab (and returns before the end-of-function reference
+        // check, so an orphaned tag would have slipped through unchecked).
+        fullConfig.route = {
+          rules: [],
+          final: proxyOutboundTag,
+          default_domain_resolver:
+            resolveDomainResolverTag(config.route?.default_domain_resolver, fullConfig.dns?.servers || []) ||
+            "local_resolver",
+        }
+        return fullConfig
+      }
+    }
+
+    // Balancer mode: build urltest outbound and route from existing config.
+    // 含 endpoints[] 的 tag 是因为 WireGuard/WARP 已从 outbounds 迁到 endpoints
+    // (见 getFullConfig 开头的迁移逻辑), 二者共享 tag 命名空间;
+    // 若这里只取 outbounds, 路由规则中指向 WG/WARP 的 tag 会被误过滤.
     // sing-box route config
     if (balancerState.enabled && balancerState.selectedOutbounds.length >= 2) {
       // Balancer mode: use urltest outbound
@@ -1919,7 +2037,11 @@ export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
           ...config.route,
           rule_set: ruleSetDefs.length > 0 ? ruleSetDefs : undefined,
           rules: filteredRules,
-          final: config.route.final || "proxy_out",
+          // 显式配置的 final 若指向已被删除的出站, 同样回退到真实存在的出口 tag
+          final:
+            config.route.final && validOutboundTags.has(config.route.final)
+              ? config.route.final
+              : proxyOutboundTag,
         }
       }
     } else if (outbounds.length > 0) {
@@ -1957,18 +2079,37 @@ export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
             outbound: "direct",
           },
         ],
-        final: "proxy_out",
+        final: proxyOutboundTag,
         default_domain_resolver: "local_dns",
       }
     }
 
-    // Ensure route.default_domain_resolver is always set (required by sing-box 1.12.0+)
-    if (fullConfig.route && !fullConfig.route.default_domain_resolver && fullConfig.dns?.servers) {
-      const ipResolver = fullConfig.dns.servers.find(
-        (s) => (s.type === "udp" || s.type === "tcp") && s.server && /^[\d.:]+$/.test(s.server)
-      )
-      if (ipResolver) {
-        fullConfig.route.default_domain_resolver = ipResolver.tag
+    // Ensure route.default_domain_resolver is set AND points to a DNS server tag that
+    // actually exists (required by sing-box 1.12.0+). sing-box refuses to start with:
+    //   FATAL create service: initialize outbound[N]: default domain resolver not found: <tag>
+    // A stale value is easy to produce: the routing UI defaults to "local_dns" (a tag only
+    // used by the no-proxy config), so switching to rule-based routing on a real proxy
+    // setup carries "local_dns" into a config whose DNS servers are remote_dns /
+    // local_resolver — and sing-box then never starts (rules appear to "not work").
+    if (fullConfig.route) {
+      const dnsServers = (fullConfig.dns?.servers || []) as Array<{
+        tag?: string
+        type?: string
+        server?: string
+        detour?: string
+      }>
+      const serverTags = new Set(dnsServers.map((s) => s.tag).filter(Boolean) as string[])
+      const current = fullConfig.route.default_domain_resolver
+      const currentTag = typeof current === "string" ? current : current?.server
+
+      if (!currentTag || !serverTags.has(currentTag)) {
+        // Same picker the routing UI uses, so "auto" means the same thing on both sides.
+        const fallbackTag = pickAutoDomainResolverTag(dnsServers)
+        if (fallbackTag) {
+          fullConfig.route.default_domain_resolver = fallbackTag
+        } else {
+          delete fullConfig.route.default_domain_resolver
+        }
       }
     }
 

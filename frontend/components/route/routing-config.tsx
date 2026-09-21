@@ -3,7 +3,6 @@
 import { useState, useEffect, useRef } from "react"
 import { Route } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useSingboxConfigStore, RouteRule } from "@/lib/store/singbox-config"
@@ -19,21 +18,45 @@ import { CnIpTab } from "./cn-ip-tab"
 interface RoutingConfigProps {
   showCard?: boolean
   availableOutbounds?: string[]
+  availableDnsServers?: string[]
+  autoDnsServerTag?: string
 }
 
 // Stable default to avoid useEffect infinite loops from reference changes
 const EMPTY_OUTBOUNDS: string[] = []
+const EMPTY_DNS_SERVERS: string[] = []
 
-export function RoutingConfig({ showCard = true, availableOutbounds = EMPTY_OUTBOUNDS }: RoutingConfigProps) {
+export function RoutingConfig({
+  showCard = true,
+  availableOutbounds = EMPTY_OUTBOUNDS,
+  availableDnsServers = EMPTY_DNS_SERVERS,
+  autoDnsServerTag = "",
+}: RoutingConfigProps) {
   const { config, setRouting } = useSingboxConfigStore()
   const { t } = useTranslation("routing")
   const initialConfig = config.route
 
   const [finalOutbound, setFinalOutbound] = useState("proxy_out")
   const [rules, setRules] = useState<RouteRule[]>([])
-  const [defaultDomainResolver, setDefaultDomainResolver] = useState("local_dns")
+  const [defaultDomainResolver, setDefaultDomainResolver] = useState("")
   const [activeTab, setActiveTab] = useState("direct")
   const [routeMode, setRouteMode] = useState<"rules" | "global_proxy" | "global_direct">("global_proxy")
+
+  // Latest DNS tags, readable from the init effect without adding it to deps
+  const dnsServersRef = useRef<string[]>(availableDnsServers)
+  dnsServersRef.current = availableDnsServers
+
+  // Only keep the resolver if it points at a DNS server that actually exists.
+  // Two cases surface as "auto" (empty value):
+  //   1. an orphaned tag — the classic case is "local_dns" left over from a
+  //      proxy-less config, which makes sing-box refuse to start;
+  //   2. the tag that equals what the store picks automatically — getFullConfig()
+  //      fills the field in on save, so without this the dropdown would come back
+  //      as "local_resolver" and look like the selection had been dropped.
+  const resolverValue =
+    availableDnsServers.includes(defaultDomainResolver) && defaultDomainResolver !== autoDnsServerTag
+      ? defaultDomainResolver
+      : ""
 
   // Passwall-style list state
   const [directDomains, setDirectDomains] = useState("")
@@ -64,7 +87,12 @@ export function RoutingConfig({ showCard = true, availableOutbounds = EMPTY_OUTB
     }
     if (initialConfig.default_domain_resolver) {
       const resolver = initialConfig.default_domain_resolver
-      setDefaultDomainResolver(typeof resolver === "string" ? resolver : resolver.server || "")
+      const tag = typeof resolver === "string" ? resolver : resolver.server || ""
+      // Drop orphan tags instead of keeping them: an unknown tag makes sing-box
+      // abort with "default domain resolver not found". Empty means "auto".
+      if (dnsServersRef.current.includes(tag)) {
+        setDefaultDomainResolver(tag)
+      }
     }
 
     // Reverse-parse existing rules into Passwall lists
@@ -138,6 +166,13 @@ export function RoutingConfig({ showCard = true, availableOutbounds = EMPTY_OUTB
     setBlockDomains(bDomains.join("\n"))
     setBlockIps(bIps.join("\n"))
     setRules(manualRules)
+
+    // Infer route mode from existing config: if it already has rules, open rule
+    // mode so the saved rules aren't wiped by the default global-proxy mode on the
+    // next state sync (which would otherwise set route to { rules: [], final }).
+    if (initialConfig.rules && initialConfig.rules.length > 0) {
+      setRouteMode("rules")
+    }
 
     isInitializedRef.current = true
   }, [initialConfig])
@@ -217,12 +252,12 @@ export function RoutingConfig({ showCard = true, availableOutbounds = EMPTY_OUTB
     const allRules = [...generatedRules, ...rules.filter((r) => r.outbound || r.action)]
 
     const routingConfig: any = { rules: allRules, final: finalOutbound }
-    if (defaultDomainResolver) {
-      routingConfig.default_domain_resolver = defaultDomainResolver
+    if (resolverValue) {
+      routingConfig.default_domain_resolver = resolverValue
     }
     setRouting(routingConfig)
   }, [
-    routeMode, finalOutbound, rules, defaultDomainResolver,
+    routeMode, finalOutbound, rules, resolverValue,
     directDomains, directIps, proxyDomains, proxyIps,
     blockDomains, blockIps,
     enableGfw, enableCnDomain, enableCnIp,
@@ -292,11 +327,18 @@ export function RoutingConfig({ showCard = true, availableOutbounds = EMPTY_OUTB
 
             <div className="space-y-2">
               <Label>{t("domainResolverLabel")}</Label>
-              <Input
-                placeholder={t("domainResolverPlaceholder")}
-                value={defaultDomainResolver}
+              <select
+                className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+                value={resolverValue}
                 onChange={(e) => setDefaultDomainResolver(e.target.value)}
-              />
+              >
+                <option value="">{t("domainResolverAuto")}</option>
+                {availableDnsServers.map((tag) => (
+                  <option key={tag} value={tag}>
+                    {tag}
+                  </option>
+                ))}
+              </select>
               <p className="text-xs text-muted-foreground">{t("domainResolverDesc")}</p>
             </div>
           </div>

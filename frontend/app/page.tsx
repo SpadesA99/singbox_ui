@@ -54,7 +54,7 @@ import {
 import { useToast } from "@/hooks/use-toast"
 import { SubscriptionManager } from "@/components/subscription-manager"
 import { JsonEditor } from "@/components/json-editor"
-import { useSingboxConfigStore } from "@/lib/store/singbox-config"
+import { useSingboxConfigStore, pickAutoDomainResolverTag } from "@/lib/store/singbox-config"
 import { apiClient } from "@/lib/api"
 import { useTranslation } from "@/lib/i18n"
 import { LanguageSwitcher } from "@/components/language-switcher"
@@ -285,6 +285,27 @@ export default function Home() {
     return tags.length > 0 ? tags : ["direct", "block"]
   }, [config.outbounds])
 
+  // Real DNS server tags for the routing tab's "default domain resolver" dropdown.
+  // Must come from getFullConfig() rather than config.dns: in single-proxy mode the
+  // store rebuilds dns.servers as remote_dns / local_resolver, so whatever the user
+  // typed into the DNS tab never reaches the saved file. Listing config.dns tags here
+  // would offer choices that silently don't exist after saving.
+  //
+  // autoDnsServerTag is the tag getFullConfig() picks on its own once the field is
+  // left empty. The dropdown renders that value as "auto" — otherwise the selection
+  // would flip to the concrete tag after a save/reload round trip and look lost.
+  const { availableDnsServers, autoDnsServerTag } = useMemo(() => {
+    try {
+      const servers = getFullConfig().dns?.servers ?? []
+      return {
+        availableDnsServers: servers.map((s) => s.tag).filter(Boolean) as string[],
+        autoDnsServerTag: pickAutoDomainResolverTag(servers) ?? "",
+      }
+    } catch {
+      return { availableDnsServers: [] as string[], autoDnsServerTag: "" }
+    }
+  }, [config, getFullConfig])
+
   const tabs = [
     { id: "subscription" as const, label: t("tabs.subscription"), icon: Rss },
     { id: "inbound" as const, label: t("tabs.inbound"), icon: Shield },
@@ -497,7 +518,14 @@ export default function Home() {
                   {activeTab === "subscription" && <SubscriptionManager onNodeSelect={(node) => handleOutboundChange(node.outbound)} />}
                   {activeTab === "inbound" && <InboundConfig showCard={false} />}
                   {activeTab === "outbound" && <OutboundConfig showCard={false} />}
-                  {activeTab === "routing" && <RoutingConfig showCard={false} availableOutbounds={availableOutbounds} />}
+                  {activeTab === "routing" && (
+                    <RoutingConfig
+                      showCard={false}
+                      availableOutbounds={availableOutbounds}
+                      availableDnsServers={availableDnsServers}
+                      autoDnsServerTag={autoDnsServerTag}
+                    />
+                  )}
                   {activeTab === "dns" && <DnsConfigComponent showCard={false} />}
                 </div>
               </div>

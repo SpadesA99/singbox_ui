@@ -1,6 +1,28 @@
+# sing-box-ui 部署配置（使用 ghcr.io 预构建镜像）
+#
+# 镜像由本仓库的 GitHub Actions 自动构建并推送到 ghcr.io
+# （.github/workflows/docker-build.yml，push 到 main / 打 tag / 手动 dispatch 时触发）
+#
+# 拉取镜像前须知：
+#   1) 若 ghcr.io/DarrenWen/singbox_ui 包为 private，需在目标机先执行
+#        docker login ghcr.io   （用具有 pull 权限的 GitHub token）
+#      或把该 package 在 GitHub 上设为 Public。
+#   2) network_mode: host 仅 Linux 有效；macOS / Windows(Docker Desktop)
+#      不支持 host 网络，需改用 ports 映射（见下方注释）。
+#   3) 管理面板无认证，默认仅监听 127.0.0.1。远程访问请用 SSH 隧道
+#      或带 Basic Auth 的反向代理，勿直接暴露公网。
+#
+# 启动（Linux，目标机已装 Docker 且当前用户可访问 /var/run/docker.sock）：
+#   docker compose pull && docker compose up -d
+#
+# macOS / Windows 备选（去掉 host 网络，改用端口映射）：
+#   services.singbox-ui.network_mode 删除，改为：
+#     ports:
+#       - "7000:7000"
+
 services:
   singbox-ui:
-    image: ghcr.io/spadesa99/singbox_ui:latest
+    image: ghcr.io/darrenwen/singbox_ui:latest
     container_name: singbox-ui
     restart: unless-stopped
     network_mode: host
