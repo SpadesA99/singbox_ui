@@ -1744,6 +1744,27 @@ export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
       fullConfig.outbounds = outbounds
     }
 
+    // Resolve the tag that route.final / dns.servers[].detour should reference.
+    //
+    // 下方多处硬编码 "proxy_out" 作为默认出口与 DNS detour, 但出站 tag 完全由用户
+    // 在 UI 里决定 —— 从订阅导入的节点 tag 是节点名 (如 "香港01"), 手动改过 tag 的
+    // 出站同理。当 outbounds 里存在代理出站却不叫 proxy_out 时, 上面的 direct 补位
+    // 不会触发 (hasProxyOutbound 已为 true), 于是落盘配置出现
+    //   route.final = "proxy_out" 但 outbounds 里没有 proxy_out
+    // 这种悬空引用, sing-box 启动直接报:
+    //   FATAL start service: default outbound not found: proxy_out
+    // (已实测: 代理出站 tag 非 proxy_out 时逐字复现该报错)
+    //
+    // 注意 dns.servers[].detour 悬空会报另一条:
+    //   FATAL start service: start dns/udp[remote_dns]: outbound detour not found: proxy_out
+    // 因此这里统一解析出一个"真实存在的出口 tag", 供下方所有引用点使用。
+    // 正常场景 (出站 tag 本就是 proxy_out) 下其值恒为 "proxy_out", 行为不变。
+    const proxyOutboundTag: string =
+      outbounds.find((o) => o.tag === "proxy_out")?.tag ||
+      mergedEndpoints.find((ep) => ep.tag === "proxy_out")?.tag ||
+      outbounds.find((o) => o.type !== "direct" && o.type !== "block" && o.type !== "dns")?.tag ||
+      "proxy_out"
+
     // Auto-fill domain_resolver for DNS servers that use domain addresses (https/tls/quic/h3)
     if (fullConfig.dns?.servers) {
       const domainTypes = new Set(["https", "tls", "quic", "h3"])
@@ -1844,7 +1865,10 @@ export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
             ...config.route,
             rule_set: ruleSetDefs.length > 0 ? ruleSetDefs : undefined,
             rules: filteredRules,
-            final: config.route.final || "proxy_out",
+            final:
+              config.route.final && validOutboundTags.has(config.route.final)
+                ? config.route.final
+                : proxyOutboundTag,
             default_domain_resolver: config.route.default_domain_resolver || "local_dns",
           }
           return fullConfig
@@ -1871,7 +1895,7 @@ export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
     if (!balancerState.enabled) {
       fullConfig.dns = {
         servers: [
-          { tag: "remote_dns", type: "udp", server: "8.8.8.8", detour: "proxy_out" },
+          { tag: "remote_dns", type: "udp", server: "8.8.8.8", detour: proxyOutboundTag },
           { tag: "local_resolver", type: "udp", server: "1.1.1.1" },
         ],
         final: "remote_dns",
@@ -1889,7 +1913,7 @@ export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
       } else {
         fullConfig.route = {
           rules: [],
-          final: "proxy_out",
+          final: proxyOutboundTag,
           default_domain_resolver: "local_resolver",
         }
         return fullConfig
@@ -1952,7 +1976,11 @@ export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
           ...config.route,
           rule_set: ruleSetDefs.length > 0 ? ruleSetDefs : undefined,
           rules: filteredRules,
-          final: config.route.final || "proxy_out",
+          // 显式配置的 final 若指向已被删除的出站, 同样回退到真实存在的出口 tag
+          final:
+            config.route.final && validOutboundTags.has(config.route.final)
+              ? config.route.final
+              : proxyOutboundTag,
         }
       }
     } else if (outbounds.length > 0) {
@@ -1990,7 +2018,7 @@ export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
             outbound: "direct",
           },
         ],
-        final: "proxy_out",
+        final: proxyOutboundTag,
         default_domain_resolver: "local_dns",
       }
     }
