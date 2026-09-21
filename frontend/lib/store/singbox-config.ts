@@ -2023,13 +2023,41 @@ export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
       }
     }
 
-    // Ensure route.default_domain_resolver is always set (required by sing-box 1.12.0+)
-    if (fullConfig.route && !fullConfig.route.default_domain_resolver && fullConfig.dns?.servers) {
-      const ipResolver = fullConfig.dns.servers.find(
-        (s) => (s.type === "udp" || s.type === "tcp") && s.server && /^[\d.:]+$/.test(s.server)
-      )
-      if (ipResolver) {
-        fullConfig.route.default_domain_resolver = ipResolver.tag
+    // Ensure route.default_domain_resolver is set AND points to a DNS server tag that
+    // actually exists (required by sing-box 1.12.0+). sing-box refuses to start with:
+    //   FATAL create service: initialize outbound[N]: default domain resolver not found: <tag>
+    // A stale value is easy to produce: the routing UI defaults to "local_dns" (a tag only
+    // used by the no-proxy config), so switching to rule-based routing on a real proxy
+    // setup carries "local_dns" into a config whose DNS servers are remote_dns /
+    // local_resolver — and sing-box then never starts (rules appear to "not work").
+    if (fullConfig.route) {
+      const dnsServers = (fullConfig.dns?.servers || []) as Array<{
+        tag?: string
+        type?: string
+        server?: string
+        detour?: string
+      }>
+      const serverTags = new Set(dnsServers.map((s) => s.tag).filter(Boolean) as string[])
+      const current = fullConfig.route.default_domain_resolver
+      const currentTag = typeof current === "string" ? current : current?.server
+
+      if (!currentTag || !serverTags.has(currentTag)) {
+        // Pick the safest resolver for route-rule domain resolution, in order:
+        //   1. IP-based udp/tcp with NO detour — usable before the proxy tunnel exists
+        //      (using a detour-ed resolver here can deadlock: resolving the proxy
+        //       server's own domain would require the proxy to be up already)
+        //   2. any IP-based udp/tcp resolver
+        //   3. any tagged server
+        const isIpResolver = (s: { type?: string; server?: string }) =>
+          (s.type === "udp" || s.type === "tcp") && !!s.server && /^[\d.:]+$/.test(s.server!)
+        const ipNoDetour = dnsServers.find((s) => isIpResolver(s) && !s.detour)
+        const ipResolver = dnsServers.find(isIpResolver)
+        const fallbackTag = ipNoDetour?.tag || ipResolver?.tag || dnsServers.find((s) => s.tag)?.tag
+        if (fallbackTag) {
+          fullConfig.route.default_domain_resolver = fallbackTag
+        } else {
+          delete fullConfig.route.default_domain_resolver
+        }
       }
     }
 
