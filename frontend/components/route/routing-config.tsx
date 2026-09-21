@@ -19,6 +19,7 @@ interface RoutingConfigProps {
   showCard?: boolean
   availableOutbounds?: string[]
   availableDnsServers?: string[]
+  autoDnsServerTag?: string
 }
 
 // Stable default to avoid useEffect infinite loops from reference changes
@@ -29,6 +30,7 @@ export function RoutingConfig({
   showCard = true,
   availableOutbounds = EMPTY_OUTBOUNDS,
   availableDnsServers = EMPTY_DNS_SERVERS,
+  autoDnsServerTag = "",
 }: RoutingConfigProps) {
   const { config, setRouting } = useSingboxConfigStore()
   const { t } = useTranslation("routing")
@@ -45,9 +47,16 @@ export function RoutingConfig({
   dnsServersRef.current = availableDnsServers
 
   // Only keep the resolver if it points at a DNS server that actually exists.
-  // An orphaned tag (the classic case: "local_dns" left over from a proxy-less
-  // config) makes sing-box refuse to start, so we surface it as "auto" instead.
-  const resolverValue = availableDnsServers.includes(defaultDomainResolver) ? defaultDomainResolver : ""
+  // Two cases surface as "auto" (empty value):
+  //   1. an orphaned tag — the classic case is "local_dns" left over from a
+  //      proxy-less config, which makes sing-box refuse to start;
+  //   2. the tag that equals what the store picks automatically — getFullConfig()
+  //      fills the field in on save, so without this the dropdown would come back
+  //      as "local_resolver" and look like the selection had been dropped.
+  const resolverValue =
+    availableDnsServers.includes(defaultDomainResolver) && defaultDomainResolver !== autoDnsServerTag
+      ? defaultDomainResolver
+      : ""
 
   // Passwall-style list state
   const [directDomains, setDirectDomains] = useState("")

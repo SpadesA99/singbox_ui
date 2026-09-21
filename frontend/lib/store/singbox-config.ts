@@ -1205,6 +1205,34 @@ interface SingboxConfigStore {
   getFullConfig: () => SingBoxConfig
 }
 
+// ============= Shared helpers =============
+
+/**
+ * Pick the DNS server tag that `route.default_domain_resolver` falls back to when
+ * the user leaves it on "auto" (or is carrying a stale / orphaned tag).
+ *
+ * Priority:
+ *   1. IP-based udp/tcp with NO detour — usable before the proxy tunnel exists.
+ *      A detour-ed resolver here can deadlock: resolving the proxy server's own
+ *      domain would require the proxy to be up already.
+ *   2. any IP-based udp/tcp resolver
+ *   3. any tagged server
+ *
+ * Exported so the routing UI and getFullConfig() share a single definition of
+ * "auto". The UI hides the value whenever it equals this auto-pick — otherwise
+ * choosing "auto" would come back as the concrete tag after saving and look like
+ * the setting had been silently dropped.
+ */
+export function pickAutoDomainResolverTag(
+  servers: Array<{ tag?: string; type?: string; server?: string; detour?: string }>
+): string | undefined {
+  const isIpResolver = (s: { type?: string; server?: string }) =>
+    (s.type === "udp" || s.type === "tcp") && !!s.server && /^[\d.:]+$/.test(s.server!)
+  const ipNoDetour = servers.find((s) => isIpResolver(s) && !s.detour)
+  const ipResolver = servers.find(isIpResolver)
+  return ipNoDetour?.tag || ipResolver?.tag || servers.find((s) => s.tag)?.tag
+}
+
 // ============= Store Implementation =============
 
 export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
@@ -2042,17 +2070,8 @@ export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
       const currentTag = typeof current === "string" ? current : current?.server
 
       if (!currentTag || !serverTags.has(currentTag)) {
-        // Pick the safest resolver for route-rule domain resolution, in order:
-        //   1. IP-based udp/tcp with NO detour — usable before the proxy tunnel exists
-        //      (using a detour-ed resolver here can deadlock: resolving the proxy
-        //       server's own domain would require the proxy to be up already)
-        //   2. any IP-based udp/tcp resolver
-        //   3. any tagged server
-        const isIpResolver = (s: { type?: string; server?: string }) =>
-          (s.type === "udp" || s.type === "tcp") && !!s.server && /^[\d.:]+$/.test(s.server!)
-        const ipNoDetour = dnsServers.find((s) => isIpResolver(s) && !s.detour)
-        const ipResolver = dnsServers.find(isIpResolver)
-        const fallbackTag = ipNoDetour?.tag || ipResolver?.tag || dnsServers.find((s) => s.tag)?.tag
+        // Same picker the routing UI uses, so "auto" means the same thing on both sides.
+        const fallbackTag = pickAutoDomainResolverTag(dnsServers)
         if (fallbackTag) {
           fullConfig.route.default_domain_resolver = fallbackTag
         } else {

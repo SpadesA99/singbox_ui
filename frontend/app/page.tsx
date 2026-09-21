@@ -54,7 +54,7 @@ import {
 import { useToast } from "@/hooks/use-toast"
 import { SubscriptionManager } from "@/components/subscription-manager"
 import { JsonEditor } from "@/components/json-editor"
-import { useSingboxConfigStore } from "@/lib/store/singbox-config"
+import { useSingboxConfigStore, pickAutoDomainResolverTag } from "@/lib/store/singbox-config"
 import { apiClient } from "@/lib/api"
 import { useTranslation } from "@/lib/i18n"
 import { LanguageSwitcher } from "@/components/language-switcher"
@@ -290,12 +290,19 @@ export default function Home() {
   // store rebuilds dns.servers as remote_dns / local_resolver, so whatever the user
   // typed into the DNS tab never reaches the saved file. Listing config.dns tags here
   // would offer choices that silently don't exist after saving.
-  const availableDnsServers = useMemo(() => {
+  //
+  // autoDnsServerTag is the tag getFullConfig() picks on its own once the field is
+  // left empty. The dropdown renders that value as "auto" — otherwise the selection
+  // would flip to the concrete tag after a save/reload round trip and look lost.
+  const { availableDnsServers, autoDnsServerTag } = useMemo(() => {
     try {
-      const full = getFullConfig()
-      return (full.dns?.servers ?? []).map((s) => s.tag).filter(Boolean) as string[]
+      const servers = getFullConfig().dns?.servers ?? []
+      return {
+        availableDnsServers: servers.map((s) => s.tag).filter(Boolean) as string[],
+        autoDnsServerTag: pickAutoDomainResolverTag(servers) ?? "",
+      }
     } catch {
-      return []
+      return { availableDnsServers: [] as string[], autoDnsServerTag: "" }
     }
   }, [config, getFullConfig])
 
@@ -516,6 +523,7 @@ export default function Home() {
                       showCard={false}
                       availableOutbounds={availableOutbounds}
                       availableDnsServers={availableDnsServers}
+                      autoDnsServerTag={autoDnsServerTag}
                     />
                   )}
                   {activeTab === "dns" && <DnsConfigComponent showCard={false} />}
