@@ -1233,6 +1233,26 @@ export function pickAutoDomainResolverTag(
   return ipNoDetour?.tag || ipResolver?.tag || servers.find((s) => s.tag)?.tag
 }
 
+/**
+ * Keep a user-supplied `route.default_domain_resolver` if — and only if — it points
+ * at a DNS server that will actually exist in the emitted config; otherwise fall
+ * back to the auto-pick. `undefined` means "no usable resolver at all".
+ *
+ * dns.servers is rebuilt per mode (proxy / no-proxy / balancer), so a tag the user
+ * picked earlier can silently become orphaned, and an orphaned tag makes sing-box
+ * refuse to start. Callers that return before the end-of-function reference check
+ * must use this instead of trusting the raw value.
+ */
+export function resolveDomainResolverTag(
+  requested: string | DomainResolveOptions | undefined,
+  servers: Array<{ tag?: string; type?: string; server?: string; detour?: string }>
+): string | undefined {
+  const tag = typeof requested === "string" ? requested : requested?.server
+  const tags = new Set(servers.map((s) => s.tag).filter(Boolean) as string[])
+  if (tag && tags.has(tag)) return tag
+  return pickAutoDomainResolverTag(servers)
+}
+
 // ============= Store Implementation =============
 
 export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
@@ -1897,7 +1917,13 @@ export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
               config.route.final && validOutboundTags.has(config.route.final)
                 ? config.route.final
                 : proxyOutboundTag,
-            default_domain_resolver: config.route.default_domain_resolver || "local_dns",
+            // This branch returns before the end-of-function reference check, so the
+            // tag must be validated here: dns.servers was just rebuilt down to the
+            // single "local_dns" entry above, making any other previously-valid tag
+            // orphaned (e.g. a "remote_dns" left over from when a proxy existed).
+            default_domain_resolver:
+              resolveDomainResolverTag(config.route.default_domain_resolver, fullConfig.dns?.servers || []) ||
+              "local_dns",
           }
           return fullConfig
         }
@@ -1939,10 +1965,17 @@ export const useSingboxConfigStore = create<SingboxConfigStore>((set, get) => ({
         // the `else if (config.route)` branch (line ~1910) which preserves the
         // user's route rules.
       } else {
+        // No route rules: only `final` needs a sane default, but an explicit
+        // resolver choice still has to survive. This used to hard-code
+        // "local_resolver", which silently discarded whatever the user picked in
+        // the routing tab (and returns before the end-of-function reference
+        // check, so an orphaned tag would have slipped through unchecked).
         fullConfig.route = {
           rules: [],
           final: proxyOutboundTag,
-          default_domain_resolver: "local_resolver",
+          default_domain_resolver:
+            resolveDomainResolverTag(config.route?.default_domain_resolver, fullConfig.dns?.servers || []) ||
+            "local_resolver",
         }
         return fullConfig
       }
