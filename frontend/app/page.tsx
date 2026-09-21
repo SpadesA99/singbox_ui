@@ -285,6 +285,20 @@ export default function Home() {
     return tags.length > 0 ? tags : ["direct", "block"]
   }, [config.outbounds])
 
+  // Real DNS server tags for the routing tab's "default domain resolver" dropdown.
+  // Must come from getFullConfig() rather than config.dns: in single-proxy mode the
+  // store rebuilds dns.servers as remote_dns / local_resolver, so whatever the user
+  // typed into the DNS tab never reaches the saved file. Listing config.dns tags here
+  // would offer choices that silently don't exist after saving.
+  const availableDnsServers = useMemo(() => {
+    try {
+      const full = getFullConfig()
+      return (full.dns?.servers ?? []).map((s) => s.tag).filter(Boolean) as string[]
+    } catch {
+      return []
+    }
+  }, [config, getFullConfig])
+
   const tabs = [
     { id: "subscription" as const, label: t("tabs.subscription"), icon: Rss },
     { id: "inbound" as const, label: t("tabs.inbound"), icon: Shield },
@@ -497,7 +511,13 @@ export default function Home() {
                   {activeTab === "subscription" && <SubscriptionManager onNodeSelect={(node) => handleOutboundChange(node.outbound)} />}
                   {activeTab === "inbound" && <InboundConfig showCard={false} />}
                   {activeTab === "outbound" && <OutboundConfig showCard={false} />}
-                  {activeTab === "routing" && <RoutingConfig showCard={false} availableOutbounds={availableOutbounds} />}
+                  {activeTab === "routing" && (
+                    <RoutingConfig
+                      showCard={false}
+                      availableOutbounds={availableOutbounds}
+                      availableDnsServers={availableDnsServers}
+                    />
+                  )}
                   {activeTab === "dns" && <DnsConfigComponent showCard={false} />}
                 </div>
               </div>
